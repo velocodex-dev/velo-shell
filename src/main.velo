@@ -14,7 +14,6 @@ var _plain: Bool = false
 var _noBanner: Bool = false
 var _session: Str = ""
 var _sessionFile: Str = ""
-var _sessionExe: Str = ""
 var _history: [Str] = make_array(0, "")
 var _historyFile: Str = ""
 var _lastExit: Int = 0
@@ -416,24 +415,17 @@ dfn _emitOutput(out: Str, failed: Bool) -> Unit:
 // runs the image and returns true when the build succeeded.
 dfn _compileAndRun(src: Str) -> Bool:
     write_file(_sessionFile, src)
-    let cmd = _quote(_compiler) + " build " + _quote(_sessionFile) + " -o " + _quote(_sessionExe)
-    let buildOut = _captureCmd(cmd)
+    // In-memory AOT: `mem` compiles to an image, maps it and jumps to the
+    // entry point inside the compiler process -- no .exe on disk and no
+    // second process spawn.
+    let cmd = _quote(_compiler) + " mem " + _quote(_sessionFile)
+    let out = _captureCmd(cmd)
     let code = _lastExit
+    var failed = code != 0 or _contains(out, "panic:") or _contains(out, "error[")
+    _emitOutput(out, failed)
     if code != 0:
-        if len(buildOut) > 0:
-            _emitOutput(buildOut, true)
-        else:
-            _warn("build failed (exit " + str(code) + ")")
-        return false
-    if len(buildOut) > 0:
-        print(buildOut)
-    let runOut = _captureCmd(_quote(_sessionExe))
-    let rcode = _lastExit
-    var failed = rcode != 0 or _contains(runOut, "panic:") or _contains(runOut, "error[")
-    _emitOutput(runOut, failed)
-    if rcode != 0:
-        _warn("program exited with code " + str(rcode))
-    return true
+        _warn("submission exited with code " + str(code))
+    return code == 0
 
 dfn _submit(text: Str) -> Unit:
     var src = text
@@ -505,10 +497,6 @@ let customDir = cli.value(parsed, "session-dir")
 if len(customDir) > 0:
     tmpDir = customDir
 _sessionFile = tmpDir + "/veloshell_session.velo"
-if @platform() == "windows":
-    _sessionExe = tmpDir + "/veloshell_session.exe"
-else:
-    _sessionExe = tmpDir + "/veloshell_session"
 var homeDir = env("USERPROFILE")
 if len(homeDir) == 0:
     homeDir = env("HOME")

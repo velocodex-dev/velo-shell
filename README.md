@@ -13,7 +13,7 @@ file** and recompiles it on each submission:
 | `pkg:cli` | option parser (`--plain`, `--no-banner`, `--compiler`, `--session-dir`, `--help`, `--version`) |
 | ANSI helpers | banner, colored prompt, colored error/panic output, `:vars` |
 | `std:io` | byte-level stdin line reader that also detects EOF |
-| compiler CLI | builds the session file to a temporary executable  |
+| compiler CLI | `velocodex mem` compiles to an image, maps it in memory and runs it (no `.exe`) |
 | session state | declarations and assignments are persisted as module globals |
 
 ### REPL loop
@@ -86,15 +86,16 @@ The session source/executable default to the platform temp directory
 - **Per-submission compile cost:** every submission recompiles the session.
   This is a deliberate trade-off: Velocodex compiles its whole self-hosted
   compiler (~50k lines) in roughly 700 ms, while a shell session is usually
-  only a few dozen lines, so each line compiles in the low-millisecond range
-  and the produced binary starts directly. Measured on the dev machine
-  (Windows x64): shell startup `--version` ~6 ms, a single-expression session
-  ~7 ms, and one-shot build+run of a ~30-line script ~27 ms (comparable to
-  Python 3.11 startup+run at ~27 ms). However, a 29-line session entered as
-  16 separate submissions took ~305 ms because each submission spawns the
-  compiler; multi-line sessions with many separate submissions can therefore
-  be slower than one Python run, while multi-second programs will pay the
-  compile cost again on every new line that depends on them.
+  only a few dozen lines, so each line compiles in the low-millisecond range.
+  Submissions now use the compiler's in-memory AOT loader (`velocodex mem`),
+  so no `.exe` is written and no second process is spawned. Measured on the
+  dev machine (Windows x64): shell startup `--version` ~6 ms, a
+  single-expression session ~7 ms, direct `velocodex mem` one-shot ~7 ms, and
+  a 29-line session entered as 16 separate submissions ~92–134 ms (down from
+  ~305 ms with file-based build + spawn). A single Python 3.11 run of the
+  same ~30-line script is still ~27 ms, so many separate submissions can
+  remain slower than one interpreter run, while multi-second programs will
+  pay the compile cost again on every new line that depends on them.
 - State is the session source: `var` globals persist, but an expression line
   is not stored. Assignments that depend on previous ephemeral effects (for
   example repeated `x = x + 1`) replay from the persisted source.

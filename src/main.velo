@@ -46,14 +46,20 @@ dfn _endsWith(s: Str, suf: Str) -> Bool:
         return false
     return slice(s, len(s) - len(suf), len(s)) == suf
 
+dfn _isIdentChar(c: Int) -> Bool:
+    if c >= 48 and c <= 57:
+        return true
+    if c >= 65 and c <= 90:
+        return true
+    if c >= 97 and c <= 122:
+        return true
+    return c == 95
+
 dfn _firstWord(s: Str) -> Str:
     var i = 0
-    while i < len(s):
-        let c = s[i]
-        if c == 32 or c == 9 or c == 13:
-            return slice(s, 0, i)
+    while i < len(s) and _isIdentChar(s[i]):
         i = i + 1
-    return s
+    return slice(s, 0, i)
 
 // _readLine returns (line, eof). Unlike std:io.read_line it distinguishes an
 // empty line from end of input.

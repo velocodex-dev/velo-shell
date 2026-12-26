@@ -87,10 +87,14 @@ The session source/executable default to the platform temp directory
   This is a deliberate trade-off: Velocodex compiles its whole self-hosted
   compiler (~50k lines) in roughly 700 ms, while a shell session is usually
   only a few dozen lines, so each line compiles in the low-millisecond range
-  and the produced binary starts directly. For interactive use this is still
-  typically faster than Python's interpreter startup plus executing the same
-  small script. Multi-second programs, however, will pay the compile cost
-  again on every new line that depends on them.
+  and the produced binary starts directly. Measured on the dev machine
+  (Windows x64): shell startup `--version` ~6 ms, a single-expression session
+  ~7 ms, and one-shot build+run of a ~30-line script ~27 ms (comparable to
+  Python 3.11 startup+run at ~27 ms). However, a 29-line session entered as
+  16 separate submissions took ~305 ms because each submission spawns the
+  compiler; multi-line sessions with many separate submissions can therefore
+  be slower than one Python run, while multi-second programs will pay the
+  compile cost again on every new line that depends on them.
 - State is the session source: `var` globals persist, but an expression line
   is not stored. Assignments that depend on previous ephemeral effects (for
   example repeated `x = x + 1`) replay from the persisted source.

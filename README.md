@@ -83,8 +83,14 @@ The session source/executable default to the platform temp directory
 
 ## Known limits
 
-- Every submission recompiles the session, so multi-second programs pay the
-  compiler cost per line.
+- **Per-submission compile cost:** every submission recompiles the session.
+  This is a deliberate trade-off: Velocodex compiles its whole self-hosted
+  compiler (~50k lines) in roughly 700 ms, while a shell session is usually
+  only a few dozen lines, so each line compiles in the low-millisecond range
+  and the produced binary starts directly. For interactive use this is still
+  typically faster than Python's interpreter startup plus executing the same
+  small script. Multi-second programs, however, will pay the compile cost
+  again on every new line that depends on them.
 - State is the session source: `var` globals persist, but an expression line
   is not stored. Assignments that depend on previous ephemeral effects (for
   example repeated `x = x + 1`) replay from the persisted source.

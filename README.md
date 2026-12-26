@@ -35,7 +35,7 @@ file** and recompiles it on each submission:
 ### Meta commands
 
 ```
-:help    :history    :vars    :clear    :reset    :quit
+:help    :history    :vars    :paste    :clear    :reset    :quit
 ```
 
 - `:clear` / `:cls` clears the terminal screen (session stays).
@@ -58,6 +58,14 @@ Linux). Multiline blocks are stored with `\n` escapes.
 
 When an input line ends with `:`, the shell shows a continuation prompt
 `... ` and keeps reading lines until a blank line commits the block.
+
+### Paste / one-shot script
+
+`:paste` (or bare `paste`) enters paste mode. Type or paste any multi-line
+script and finish with `:end` (or `.`) on its own line. The whole script is
+compiled once through the in-memory AOT path on top of the current session and
+is not persisted, so its output stays one-shot. A 29-line script runs in about
+14 ms end-to-end through the shell.
 
 ## Build
 
@@ -92,10 +100,12 @@ The session source/executable default to the platform temp directory
   dev machine (Windows x64): shell startup `--version` ~6 ms, a
   single-expression session ~7 ms, direct `velocodex mem` one-shot ~7 ms, and
   a 29-line session entered as 16 separate submissions ~92–134 ms (down from
-  ~305 ms with file-based build + spawn). A single Python 3.11 run of the
-  same ~30-line script is still ~27 ms, so many separate submissions can
-  remain slower than one interpreter run, while multi-second programs will
-  pay the compile cost again on every new line that depends on them.
+  ~305 ms with file-based build + spawn), while the same 29-line script run
+  through `:paste` as one submission takes ~14 ms end-to-end. A single Python
+  3.11 run of the same script is ~27 ms, so one-shot paste is faster than
+  Python and many separate submissions can remain slower, while multi-second
+  programs will pay the compile cost again on every new line that depends on
+  them.
 - State is the session source: `var` globals persist, but an expression line
   is not stored. Assignments that depend on previous ephemeral effects (for
   example repeated `x = x + 1`) replay from the persisted source.

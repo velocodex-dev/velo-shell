@@ -163,6 +163,43 @@ dfn _contPrompt() -> Unit:
     else:
         print(_paint("96", "...") + " ")
 
+dfn _pastePrompt() -> Unit:
+    if _plain:
+        print("paste> ")
+    else:
+        print(_paint("1;95", "paste") + _paint("1;93", ">") + " ")
+
+// _pasteRun reads a whole script until a line containing only `:end` (or
+// `.`) and compiles it once through the in-memory AOT path. The pasted
+// script runs on top of the current session but is not persisted, so its
+// output-producing lines do not replay on later submissions.
+dfn _pasteRun() -> Unit:
+    if _plain:
+        println("Paste mode: enter source, finish with :end on its own line.")
+    else:
+        println(_paint("1;96", "Paste mode") + " " + _paint("2", "enter source, finish with :end on its own line."))
+    var src = ""
+    var first = true
+    var done = false
+    while not done:
+        _pastePrompt()
+        let (pl, peof) = _readLine()
+        if peof:
+            done = true
+        else:
+            let pt = _trim(pl)
+            if pt == ":end" or pt == ".":
+                done = true
+            else:
+                if first:
+                    src = pl
+                    first = false
+                else:
+                    src = src + "\n" + pl
+    if len(_trim(src)) > 0:
+        let candidate = _session + "\n" + src + "\n"
+        _compileAndRun(candidate)
+
 dfn _histEncode(s: Str) -> Str:
     var out = ""
     var i = 0
@@ -300,6 +337,7 @@ dfn _warn(msg: Str) -> Unit:
 dfn _help() -> Unit:
     if _plain:
         var body = "Enter Velocodex statements or expressions, ending with a blank line for blocks.\n\n"
+        body = body + ":paste    run a whole script in one compile (:end to finish)\n"
         body = body + ":help     show this help\n"
         body = body + ":history  show command history\n"
         body = body + ":vars     show the current session source\n"
@@ -313,7 +351,9 @@ dfn _help() -> Unit:
     println("")
     println(_paint("1;96", "Velocodex Shell - Help"))
     println(_paint("2", "Enter statements/expressions; a line ending with ':' starts a block until a blank line."))
+    println(_paint("2", "Use :paste to run a whole multi-line script in one in-memory compile."))
     println("")
+    println(_paint("1;93", ":paste") + "    run a whole script in one compile (:end to finish)")
     println(_paint("1;93", ":help") + "     show this help")
     println(_paint("1;93", ":history") + "  show command history")
     println(_paint("1;93", ":vars") + "     show the current session source")
@@ -559,6 +599,8 @@ while alive:
                 _help()
             elif inText == ":history":
                 _historyShow()
+            elif inText == ":paste":
+                _pasteRun()
             elif inText == ":clear" or inText == ":cls":
                 _clearScreen()
             elif inText == ":reset":
@@ -593,6 +635,8 @@ while alive:
             _help()
         elif inText == "history":
             _historyShow()
+        elif inText == "paste":
+            _pasteRun()
         elif inText == "vars":
             _showSession()
         elif inText == "clear" or inText == "cls":

@@ -1,0 +1,8 @@
+[package]
+name = "veloshell"
+version = "0.2.0"
+description = "Interactive Python-like REPL for Velocodex: session globals, history, multiline blocks and colored output."
+entry = "src/main.velo"
+
+[dependencies]
+cli = "github:velocodex-dev/velo-cli"

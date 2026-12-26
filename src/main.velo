@@ -1,0 +1,616 @@
+// Velocodex Interactive Shell (veloshell)
+// A Python-like REPL for Velocodex: statements/declarations persist in a
+// session file, expressions are compiled and printed on the fly.
+//
+// Because Velocodex is AOT-only, each submission is compiled with the
+// `velocodex` CLI and run; the session source keeps top-level globals,
+// functions and structs alive between prompts.
+
+import "pkg:cli" as cli
+import "std:io" as io
+
+var _compiler: Str = "velocodex"
+var _plain: Bool = false
+var _noBanner: Bool = false
+var _session: Str = ""
+var _sessionFile: Str = ""
+var _sessionExe: Str = ""
+var _history: [Str] = make_array(0, "")
+var _historyFile: Str = ""
+var _lastExit: Int = 0
+
+dfn _trim(s: Str) -> Str:
+    var a = 0
+    var b = len(s)
+    while a < b:
+        let c = s[a]
+        if c == 32 or c == 9 or c == 13:
+            a = a + 1
+        else:
+            break
+    while b > a:
+        let c = s[b - 1]
+        if c == 32 or c == 9 or c == 13:
+            b = b - 1
+        else:
+            break
+    return slice(s, a, b)
+
+dfn _startsWith(s: Str, pre: Str) -> Bool:
+    if len(s) < len(pre):
+        return false
+    return slice(s, 0, len(pre)) == pre
+
+dfn _endsWith(s: Str, suf: Str) -> Bool:
+    if len(s) < len(suf):
+        return false
+    return slice(s, len(s) - len(suf), len(s)) == suf
+
+dfn _firstWord(s: Str) -> Str:
+    var i = 0
+    while i < len(s):
+        let c = s[i]
+        if c == 32 or c == 9 or c == 13:
+            return slice(s, 0, i)
+        i = i + 1
+    return s
+
+// _readLine returns (line, eof). Unlike std:io.read_line it distinguishes an
+// empty line from end of input.
+dfn _readLine() -> (Str, Bool):
+    var bytes = make_array(0, 0)
+    var c = io.stdin_read_byte()
+    if c < 0:
+        return ("", true)
+    while c >= 0 and c != 10:
+        if c != 13:
+            push(bytes, c)
+        c = io.stdin_read_byte()
+    return (str_from_bytes(bytes), false)
+
+dfn _isDeclWord(w: Str) -> Bool:
+    return w == "dfn" or w == "struct" or w == "enum" or w == "const" or w == "import" or w == "extern" or w == "pub" or w == "let" or w == "var"
+
+dfn _isBlockWord(w: Str) -> Bool:
+    return w == "if" or w == "while" or w == "for" or w == "match" or w == "region" or w == "cleanup" or w == "discard"
+
+// _hasTopAssign reports a top-level assignment (x = ...), not a comparison.
+dfn _hasTopAssign(line: Str) -> Bool:
+    var depth = 0
+    var i = 0
+    while i < len(line):
+        let c = line[i]
+        if c == 40 or c == 91:
+            depth = depth + 1
+        if c == 41 or c == 93:
+            depth = depth - 1
+        if c == 61 and depth == 0:
+            var prev = 0
+            if i > 0:
+                prev = line[i - 1]
+            var nxt = 0
+            if i + 1 < len(line):
+                nxt = line[i + 1]
+            if prev != 61 and prev != 33 and prev != 60 and prev != 62 and nxt != 61 and nxt != 62:
+                return true
+        i = i + 1
+    return false
+
+// _isStatement decides whether the line is a persistent statement/declaration
+// rather than an expression to print.
+dfn _isStatement(line: Str) -> Bool:
+    let w = _firstWord(line)
+    if _isDeclWord(w) or _isBlockWord(w):
+        return true
+    if w == "return" or w == "break" or w == "continue":
+        return true
+    if w == "println" or w == "print" or w == "eprintln" or w == "eprint" or w == "assert":
+        return true
+    return _hasTopAssign(line)
+
+dfn _quote(s: Str) -> Str:
+    var q = "\""
+    var i = 0
+    while i < len(s):
+        if s[i] == 34:
+            q = q + "\\\""
+        else:
+            q = q + slice(s, i, i + 1)
+        i = i + 1
+    return q + "\""
+
+dfn _paint(code: Str, text: Str) -> Str:
+    return "\x1b[" + code + "m" + text + "\x1b[0m"
+
+dfn _enableVt() -> Unit:
+    if @platform() != "windows":
+        return
+    [unlock-memory-partial]:
+        let lib = @dlopen("kernel32.dll")
+        if @pbits(lib) != 0:
+            let fnGet = @dlsym(lib, "GetStdHandle")
+            let fnGetMode = @dlsym(lib, "GetConsoleMode")
+            let fnSetMode = @dlsym(lib, "SetConsoleMode")
+            if @pbits(fnGet) != 0 and @pbits(fnGetMode) != 0 and @pbits(fnSetMode) != 0:
+                let hRaw = @call_ptr(fnGet, -11)
+                let h = @pfrombits(hRaw)
+                if @pbits(h) != 0:
+                    let m = @alloc(4)
+                    if @call_ptr(fnGetMode, h, m) != 0:
+                        var mode = @load_u32(m)
+                        mode = mode | 4
+                        var setRes = @call_ptr(fnSetMode, h, mode)
+                    @free(m)
+
+dfn _clearScreen() -> Unit:
+    // 2J clears the viewport, 3J drops the saved scrollback, H homes cursor.
+    print("\x1b[2J\x1b[3J\x1b[H")
+
+dfn _prompt() -> Unit:
+    if _plain:
+        print("velo> ")
+    else:
+        print(_paint("1;92", "velo") + _paint("1;93", ">") + " ")
+
+dfn _contPrompt() -> Unit:
+    if _plain:
+        print("... ")
+    else:
+        print(_paint("96", "...") + " ")
+
+dfn _histEncode(s: Str) -> Str:
+    var out = ""
+    var i = 0
+    while i < len(s):
+        let c = s[i]
+        if c == 92:
+            out = out + "\\\\"
+        elif c == 10:
+            out = out + "\\n"
+        elif c == 13:
+            out = out + "\\r"
+        else:
+            out = out + slice(s, i, i + 1)
+        i = i + 1
+    return out
+
+dfn _histDecode(s: Str) -> Str:
+    var out = ""
+    var i = 0
+    while i < len(s):
+        if s[i] == 92 and i + 1 < len(s):
+            let n = s[i + 1]
+            if n == 110:
+                out = out + "\n"
+                i = i + 2
+            elif n == 114:
+                out = out + "\r"
+                i = i + 2
+            elif n == 92:
+                out = out + "\\"
+                i = i + 2
+            else:
+                out = out + slice(s, i, i + 1)
+                i = i + 1
+        else:
+            out = out + slice(s, i, i + 1)
+            i = i + 1
+    return out
+
+dfn _histDisplay(s: Str) -> Str:
+    var out = ""
+    var i = 0
+    while i < len(s):
+        if s[i] == 10:
+            out = out + " \\n "
+        elif s[i] == 13:
+            out = out + ""
+        else:
+            out = out + slice(s, i, i + 1)
+        i = i + 1
+    return out
+
+dfn _splitLines(s: Str) -> [Str]:
+    var out = make_array(0, "")
+    var start = 0
+    var i = 0
+    while i < len(s):
+        if s[i] == 10:
+            push(out, slice(s, start, i))
+            start = i + 1
+        i = i + 1
+    if start < len(s):
+        push(out, slice(s, start, len(s)))
+    return out
+
+dfn _historySave() -> Unit:
+    if len(_historyFile) == 0:
+        return
+    var out = ""
+    var i = 0
+    while i < len(_history):
+        out = out + _histEncode(_history[i]) + "\n"
+        i = i + 1
+    write_file(_historyFile, out)
+
+dfn _historyAdd(line: Str) -> Unit:
+    if len(_trim(line)) == 0:
+        return
+    if len(_history) > 0 and _history[len(_history) - 1] == line:
+        return
+    push(_history, line)
+    if len(_history) > 200:
+        var nh = make_array(0, "")
+        var i = 1
+        while i < len(_history):
+            push(nh, _history[i])
+            i = i + 1
+        _history = nh
+
+dfn _historyShow() -> Unit:
+    if len(_history) == 0:
+        _ok("history is empty")
+        return
+    if _plain:
+        var body = ""
+        var i = 0
+        while i < len(_history):
+            body = body + str(i + 1) + "  " + _histDisplay(_history[i]) + "\n"
+            i = i + 1
+        print(body)
+        return
+    println("")
+    println(_paint("1;96", "History"))
+    var j = 0
+    while j < len(_history):
+        println(_paint("1;93", str(j + 1)) + "  " + _histDisplay(_history[j]))
+        j = j + 1
+    println("")
+
+dfn _parseDigits(s: Str) -> Int:
+    if len(s) == 0:
+        return -1
+    var n = 0
+    var i = 0
+    while i < len(s):
+        let c = s[i]
+        if c < 48 or c > 57:
+            return -1
+        n = n * 10 + (c - 48)
+        i = i + 1
+    return n
+
+dfn _ok(msg: Str) -> Unit:
+    if _plain:
+        println(msg)
+    else:
+        println(_paint("1;92", "ok") + " " + msg)
+
+dfn _warn(msg: Str) -> Unit:
+    if _plain:
+        eprintln(msg)
+    else:
+        eprintln(_paint("1;91", "error") + " " + msg)
+
+dfn _help() -> Unit:
+    if _plain:
+        var body = "Enter Velocodex statements or expressions, ending with a blank line for blocks.\n\n"
+        body = body + ":help     show this help\n"
+        body = body + ":history  show command history\n"
+        body = body + ":vars     show the current session source\n"
+        body = body + ":clear    clear the terminal screen\n"
+        body = body + ":reset    clear the screen and the session\n"
+        body = body + ":quit     exit the shell\n\n"
+        body = body + "!!        rerun the last submission\n"
+        body = body + "!N        rerun history entry N"
+        println(body)
+        return
+    println("")
+    println(_paint("1;96", "Velocodex Shell - Help"))
+    println(_paint("2", "Enter statements/expressions; a line ending with ':' starts a block until a blank line."))
+    println("")
+    println(_paint("1;93", ":help") + "     show this help")
+    println(_paint("1;93", ":history") + "  show command history")
+    println(_paint("1;93", ":vars") + "     show the current session source")
+    println(_paint("1;93", ":clear") + "    clear the terminal screen")
+    println(_paint("1;93", ":reset") + "    clear the screen and the session")
+    println(_paint("1;93", ":quit") + "     exit the shell")
+    println("")
+    println(_paint("1;95", "!!") + "        rerun the last submission")
+    println(_paint("1;95", "!N") + "        rerun history entry N")
+    println(_paint("2", "Commands also work without the leading colon; '?' is a help shortcut."))
+    println("")
+
+dfn _showSession() -> Unit:
+    if len(_session) == 0:
+        _ok("session is empty")
+        return
+    if _plain:
+        println(_session)
+        return
+    println(_paint("1;96", "Session source"))
+    let lines = _splitLines(_session)
+    var i = 0
+    while i < len(lines):
+        let l = lines[i]
+        if len(l) > 0:
+            println(_paint("2", str(i + 1)) + "  " + l)
+        else:
+            println("")
+        i = i + 1
+
+dfn _banner() -> Unit:
+    if _plain:
+        println("Velocodex shell 0.2.0 (Alpha Preview)")
+        return
+    println("")
+    println(_paint("1;95", "============================================================"))
+    println(_paint("1;96", "  V E L O C O D E X") + "  " + _paint("1;93", "Shell") + "  " + _paint("95", "0.2.0") + " " + _paint("2", "(Alpha Preview)"))
+    println(_paint("1;95", "============================================================"))
+    println(_paint("2", "Type") + " " + _paint("1;92", ":help") + " " + _paint("2", "for commands,") + " " + _paint("1;91", ":quit") + " " + _paint("2", "to exit."))
+    println("")
+
+dfn _contains(s: Str, sub: Str) -> Bool:
+    if len(sub) == 0:
+        return true
+    if len(s) < len(sub):
+        return false
+    var i = 0
+    while i + len(sub) <= len(s):
+        if slice(s, i, i + len(sub)) == sub:
+            return true
+        i = i + 1
+    return false
+
+// _captureCmd runs a command line with stdout+stderr captured into one Str
+// and stores the exit status in _lastExit.
+dfn _captureCmd(cmd: Str) -> Str:
+    let pp = @pipe()
+    let h = @spawn(cmd, 0, pp[1])
+    if h <= 0:
+        _lastExit = -1
+        return ""
+    @close(pp[1])
+    var raw = @alloc(4096)
+    var bytes = make_array(0, 0)
+    var n = 1
+    while n > 0:
+        [unlock-memory-partial]:
+            n = @read(pp[0], raw, 4096)
+            var i = 0
+            while i < n:
+                push(bytes, @load_u8(@pfrombits(@pbits(raw) + i)))
+                i = i + 1
+    @free(raw)
+    @close(pp[0])
+    _lastExit = @wait(h)
+    return str_from_bytes(bytes)
+
+// _emitOutput prints captured child output. Failed output (compiler errors,
+// panics) is printed line by line in bold red.
+dfn _emitOutput(out: Str, failed: Bool) -> Unit:
+    if len(out) == 0:
+        return
+    if not failed or _plain:
+        print(out)
+        return
+    let lines = _splitLines(out)
+    var i = 0
+    while i < len(lines):
+        var l = lines[i]
+        if len(l) > 0 and l[len(l) - 1] == 13:
+            l = slice(l, 0, len(l) - 1)
+        if len(l) > 0:
+            eprintln(_paint("1;91", l))
+        else:
+            eprintln("")
+        i = i + 1
+
+// _compileAndRun writes the candidate source, builds it with the compiler,
+// runs the image and returns true when the build succeeded.
+dfn _compileAndRun(src: Str) -> Bool:
+    write_file(_sessionFile, src)
+    let cmd = _quote(_compiler) + " build " + _quote(_sessionFile) + " -o " + _quote(_sessionExe)
+    let buildOut = _captureCmd(cmd)
+    let code = _lastExit
+    if code != 0:
+        if len(buildOut) > 0:
+            _emitOutput(buildOut, true)
+        else:
+            _warn("build failed (exit " + str(code) + ")")
+        return false
+    if len(buildOut) > 0:
+        print(buildOut)
+    let runOut = _captureCmd(_quote(_sessionExe))
+    let rcode = _lastExit
+    var failed = rcode != 0 or _contains(runOut, "panic:") or _contains(runOut, "error[")
+    _emitOutput(runOut, failed)
+    if rcode != 0:
+        _warn("program exited with code " + str(rcode))
+    return true
+
+dfn _submit(text: Str) -> Unit:
+    var src = text
+    if _endsWith(_trim(src), ":"):
+        // collect an indented block until a blank line
+        var more = true
+        while more:
+            _contPrompt()
+            let (nl, eof) = _readLine()
+            if eof:
+                more = false
+            else:
+                if len(_trim(nl)) == 0:
+                    more = false
+                else:
+                    src = src + "\n" + nl
+    _historyAdd(src)
+    let w = _firstWord(_trim(src))
+    if _isStatement(_trim(src)):
+        let candidate = _session + "\n" + src + "\n"
+        let keep = _isDeclWord(w) or _hasTopAssign(src)
+        if _compileAndRun(candidate):
+            if keep:
+                _session = candidate
+            // print/call statements stay ephemeral so they do not repeat
+    else:
+        let candidate = _session + "\nprintln(" + _trim(src) + ")\n"
+        _compileAndRun(candidate)
+
+// ---------------------------------------------------------------------------
+// Entry
+// ---------------------------------------------------------------------------
+
+let shellSpec = cli.spec("veloshell", "0.2.0 (Alpha Preview)", "Interactive Velocodex shell")
+cli.add(shellSpec, cli.flag("plain", "p", "Disable markup and colors"))
+cli.add(shellSpec, cli.flag("no-banner", "", "Skip the welcome banner"))
+cli.add(shellSpec, cli.opt_value("compiler", "c", "velocodex", "Path to the velocodex compiler"))
+cli.add(shellSpec, cli.opt_value("session-dir", "", "", "Directory for the session source and executable"))
+let parsed = cli.parse_process(shellSpec)
+if cli.help_requested(parsed):
+    cli.print_help(shellSpec)
+    exit(0)
+if cli.version_requested(parsed):
+    println(cli.version_text(shellSpec))
+    exit(0)
+if cli.has_errors(parsed):
+    cli.print_errors(parsed)
+    exit(1)
+
+_compiler = cli.value(parsed, "compiler")
+_plain = cli.is_set(parsed, "plain")
+_noBanner = cli.is_set(parsed, "no-banner")
+var tmpDir = ""
+if @platform() == "windows":
+    var lad = env("LOCALAPPDATA")
+    if len(lad) > 0:
+        tmpDir = lad + "/Temp"
+    if len(tmpDir) == 0:
+        tmpDir = env("TEMP")
+    if len(tmpDir) == 0:
+        tmpDir = env("TMP")
+else:
+    tmpDir = env("TMPDIR")
+    if len(tmpDir) == 0:
+        tmpDir = "/tmp"
+if len(tmpDir) == 0:
+    tmpDir = "."
+let customDir = cli.value(parsed, "session-dir")
+if len(customDir) > 0:
+    tmpDir = customDir
+_sessionFile = tmpDir + "/veloshell_session.velo"
+if @platform() == "windows":
+    _sessionExe = tmpDir + "/veloshell_session.exe"
+else:
+    _sessionExe = tmpDir + "/veloshell_session"
+var homeDir = env("USERPROFILE")
+if len(homeDir) == 0:
+    homeDir = env("HOME")
+if len(homeDir) == 0:
+    homeDir = tmpDir
+_enableVt()
+_historyFile = homeDir + "/.veloshell_history"
+// Load history at top level so the decoded strings stay in the entry frame.
+if len(_historyFile) > 0 and file_exists(_historyFile):
+    let histText = read_file(_historyFile)
+    let histLines = _splitLines(histText)
+    var hi = 0
+    while hi < len(histLines):
+        var hl = histLines[hi]
+        if len(hl) > 0 and hl[len(hl) - 1] == 13:
+            hl = slice(hl, 0, len(hl) - 1)
+        if len(hl) > 0:
+            var dec = ""
+            var dj = 0
+            while dj < len(hl):
+                if hl[dj] == 92 and dj + 1 < len(hl):
+                    let hn = hl[dj + 1]
+                    if hn == 110:
+                        dec = dec + "\n"
+                        dj = dj + 2
+                    elif hn == 114:
+                        dec = dec + "\r"
+                        dj = dj + 2
+                    elif hn == 92:
+                        dec = dec + "\\"
+                        dj = dj + 2
+                    else:
+                        dec = dec + slice(hl, dj, dj + 1)
+                        dj = dj + 1
+                else:
+                    dec = dec + slice(hl, dj, dj + 1)
+                    dj = dj + 1
+            push(_history, dec)
+        hi = hi + 1
+
+if not _noBanner:
+    _banner()
+
+var alive = true
+while alive:
+    _prompt()
+    let (inLine, inEof) = _readLine()
+    if inEof:
+        println("")
+        alive = false
+    else:
+        let inText = _trim(inLine)
+        if len(inText) == 0:
+            // blank input: keep going
+            alive = true
+        elif inText[0] == 58:
+            if inText == ":quit" or inText == ":exit" or inText == ":q":
+                alive = false
+            elif inText == ":help" or inText == ":h":
+                _help()
+            elif inText == ":history":
+                _historyShow()
+            elif inText == ":clear" or inText == ":cls":
+                _clearScreen()
+            elif inText == ":reset":
+                _clearScreen()
+                _session = ""
+                if not _noBanner:
+                    _banner()
+                _ok("session cleared")
+            elif inText == ":vars" or inText == ":show":
+                _showSession()
+            else:
+                _warn("unknown shell command: " + inText)
+        elif inText == "!!" or (len(inText) > 1 and inText[0] == 33):
+            var replay = ""
+            var okReplay = true
+            if inText == "!!":
+                if len(_history) == 0:
+                    _warn("history is empty")
+                    okReplay = false
+                else:
+                    replay = _history[len(_history) - 1]
+            else:
+                let idx = _parseDigits(slice(inText, 1, len(inText)))
+                if idx < 1 or idx > len(_history):
+                    _warn("no such history entry: " + inText)
+                    okReplay = false
+                else:
+                    replay = _history[idx - 1]
+            if okReplay:
+                _submit(replay)
+        elif inText == "help" or inText == "?":
+            _help()
+        elif inText == "history":
+            _historyShow()
+        elif inText == "vars":
+            _showSession()
+        elif inText == "clear" or inText == "cls":
+            _clearScreen()
+        elif inText == "reset":
+            _clearScreen()
+            _session = ""
+            if not _noBanner:
+                _banner()
+            _ok("session cleared")
+        elif inText == "quit" or inText == "exit":
+            alive = false
+        else:
+            _submit(inText)
+_historySave()
